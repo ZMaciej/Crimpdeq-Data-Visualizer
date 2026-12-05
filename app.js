@@ -5,6 +5,11 @@ const SERVICE = '7e4e1701-1ea6-40c9-9dcc-13d34ffead57';
 const DATA = '7e4e1702-1ea6-40c9-9dcc-13d34ffead57';
 const CONTROL = '7e4e1703-1ea6-40c9-9dcc-13d34ffead57';
 const COMMAND = { tare: 100, start: 101, stop: 102, batteryVoltage: 111, batteryStatus: 0x77 };
+const COMMAND_DELAY_MS = 100;
+const BATTERY_STATUS_TIMEOUT_MS = 100;
+const BATTERY_RESPONSE_TIMEOUT_MS = 3000;
+const GAUGE_ENABLED_KEY = 'crimpdeq-data-visualizer.gauge-enabled';
+const GAUGE_TARGET_KEY = 'crimpdeq-data-visualizer.gauge-target';
 const $ = id => document.getElementById(id);
 const connectButton = $('connect');
 const tareButton = $('tare');
@@ -12,6 +17,11 @@ const startButton = $('start');
 const stopButton = $('stop');
 const batteryStatus = $('battery-status');
 const canvas = $('chart');
+const sessionHistoryBody = $('session-history-body');
+const gaugeToggle = $('gauge-enabled');
+const gaugeContent = $('gauge-content');
+const gaugeTargetInput = $('gauge-target');
+const gaugeNeedle = $('gauge-needle');
 let device = null;
 let control = null;
 let data = null;
@@ -22,10 +32,11 @@ let busy = false;
 let batteryTimer = null;
 let batteryTimeout = null;
 let batteryRequest = null;
-let tareReadings = null;
-let tareOffset = 0;
-let tareDeviceId = null;
+let hasBatteryReading = false;
 let session = new Session();
+let sessionActive = false;
+let completedSessions = [];
+let nextSessionNumber = 1;
 let frame = null;
 
 function setNotice(message, error = false) {
@@ -34,6 +45,60 @@ function setNotice(message, error = false) {
   notice.hidden = !message;
   notice.classList.toggle('notice-error', error);
 }
+
+function loadGaugeSettings() {
+  let enabled = true;
+  let target = 0;
+  try {
+    const savedEnabled = localStorage.getItem(GAUGE_ENABLED_KEY);
+    const savedTarget = localStorage.getItem(GAUGE_TARGET_KEY);
+    if (savedEnabled !== null) enabled = savedEnabled === 'true';
+    if (savedTarget !== null && Number.isFinite(Number(savedTarget))) target = Number(savedTarget);
+  } catch (error) {
+    setNotice(`Could not load gauge settings: ${error.message}`, true);
+  }
+  gaugeToggle.checked = enabled;
+  gaugeContent.hidden = !enabled;
+  gaugeTargetInput.value = String(target);
+}
+
+function saveGaugeSettings() {
+  try {
+    localStorage.setItem(GAUGE_ENABLED_KEY, String(gaugeToggle.checked));
+    if (Number.isFinite(gaugeTargetInput.valueAsNumber)) {
+      localStorage.setItem(GAUGE_TARGET_KEY, String(gaugeTargetInput.valueAsNumber));
+    }
+  } catch (error) {
+    setNotice(`Could not save gauge settings: ${error.message}`, true);
+  }
+}
+
+function updateGauge(value) {
+  const target = gaugeTargetInput.valueAsNumber;
+  if (!Number.isFinite(target) || value === null) {
+    gaugeNeedle.setAttribute('hidden', '');
+    return;
+  }
+
+  const offset = value - target;
+  const position = offset < -1
+    ? 0.25 / Math.abs(offset)
+    : offset > 1
+      ? 1 - 0.25 / offset
+      : 0.5 + offset * 0.25;
+  gaugeNeedle.setAttribute('transform', `translate(${position * 280 - 140} 0)`);
+  gaugeNeedle.removeAttribute('hidden');
+}
+
+loadGaugeSettings();
+gaugeToggle.addEventListener('change', () => {
+  gaugeContent.hidden = !gaugeToggle.checked;
+  saveGaugeSettings();
+});
+gaugeTargetInput.addEventListener('input', () => {
+  updateGauge(session.current);
+  saveGaugeSettings();
+});
 
 function createWakeLockManager() {
   const isSupported = 'wakeLock' in navigator;
@@ -152,7 +217,7 @@ function updateControls() {
   const connected = Boolean(device?.gatt.connected && control);
   connectButton.disabled = busy || !navigator.bluetooth;
   connectButton.textContent = connected ? 'Disconnect' : 'Connect device';
-  tareButton.disabled = busy || !connected || running;
+  tareButton.disabled = busy || !connected;
   startButton.disabled = busy || !connected;
   startButton.textContent = running ? 'Restart' : 'Start';
   stopButton.disabled = busy || !connected || !running;
@@ -173,8 +238,55 @@ function updateDisplay() {
   $('mean').textContent = format(session.mean);
   $('max-mean').textContent = format(session.maxMean);
   $('elapsed').textContent = formatTime(session.elapsed);
+  updateGauge(session.current);
   drawChart();
+  renderSessionHistory();
   frame = null;
+}
+
+function renderSessionHistory() {
+  sessionHistoryBody.replaceChildren();
+  const addRow = (label, values, isCurrent = false) => {
+    const row = document.createElement('tr');
+    if (isCurrent) row.classList.add('session-history-current');
+    const labelCell = document.createElement('th');
+    labelCell.scope = 'row';
+    labelCell.textContent = label;
+    row.append(labelCell);
+    for (const value of [values.maximum, values.maxMean]) {
+      const cell = document.createElement('td');
+      cell.textContent = value === null ? '—' : value.toFixed(2);
+      row.append(cell);
+    }
+    sessionHistoryBody.append(row);
+  };
+
+  if (sessionActive) addRow('Current session', session, true);
+  for (const completed of completedSessions) {
+    addRow(`Session ${completed.number}`, completed);
+  }
+  if (!sessionActive && completedSessions.length === 0) {
+    const row = document.createElement('tr');
+    row.classList.add('session-history-empty');
+    const cell = document.createElement('td');
+    cell.colSpan = 3;
+    cell.textContent = 'No completed sessions yet.';
+    row.append(cell);
+    sessionHistoryBody.append(row);
+  }
+}
+
+function completeSession() {
+  if (!sessionActive) return;
+  sessionActive = false;
+  if (session.maximum !== null || session.maxMean !== null) {
+    completedSessions.unshift({
+      number: nextSessionNumber++,
+      maximum: session.maximum,
+      maxMean: session.maxMean
+    });
+  }
+  scheduleDisplay();
 }
 
 function scheduleDisplay() {
@@ -278,6 +390,7 @@ function stopBatteryRefresh() {
   if (batteryTimer !== null) clearInterval(batteryTimer);
   batteryTimer = null;
   clearBatteryRequest();
+  hasBatteryReading = false;
   batteryStatus.textContent = '';
   batteryStatus.hidden = true;
 }
@@ -294,7 +407,7 @@ async function requestBattery(kindOverride = null) {
   } catch (error) {
     if (batteryRequest === request) {
       clearBatteryRequest();
-      batteryStatus.textContent = 'Battery unavailable';
+      if (!hasBatteryReading) batteryStatus.textContent = 'Battery unavailable';
       setNotice(`Could not read battery: ${error.message}`, true);
     }
     return;
@@ -303,10 +416,13 @@ async function requestBattery(kindOverride = null) {
     batteryTimeout = setTimeout(() => {
       if (batteryRequest === request) {
         clearBatteryRequest();
-        batteryStatus.textContent = 'Battery unavailable';
-        if (kind === 'status') requestBattery('voltage');
+        if (kind === 'status') {
+          requestBattery('voltage');
+        } else if (!hasBatteryReading) {
+          batteryStatus.textContent = 'Battery unavailable';
+        }
       }
-    }, 3000);
+    }, kind === 'status' ? BATTERY_STATUS_TIMEOUT_MS : BATTERY_RESPONSE_TIMEOUT_MS);
   }
 }
 
@@ -315,6 +431,7 @@ function startBatteryRefresh() {
   if (!device?.gatt.connected) return;
   batteryStatus.hidden = false;
   batteryStatus.textContent = 'Battery --%';
+  hasBatteryReading = false;
   requestBattery();
   batteryTimer = setInterval(requestBattery, 10000);
 }
@@ -331,25 +448,22 @@ function onData(event) {
     if (result) {
       const estimate = result.estimated ? '~' : '';
       batteryStatus.textContent = `Battery ${estimate}${result.percent}%`;
+      hasBatteryReading = true;
       clearBatteryRequest();
     }
   }
   const measurements = decodeMeasurements(view);
-  if (tareReadings) {
-    for (const sample of measurements) tareReadings.push(sample.weight);
-    return;
-  }
   if (!running) return;
-  for (const sample of measurements) session.add(sample.weight - tareOffset, sample.timestamp);
+  for (const sample of measurements) session.add(sample.weight, sample.timestamp);
   scheduleDisplay();
 }
 
 function resetConnection(disconnectedDevice, handler) {
   if (handler) disconnectedDevice.removeEventListener('gattserverdisconnected', handler);
   if (disconnectedDevice !== device || handler !== disconnectHandler) return false;
+  completeSession();
   stopBatteryRefresh();
   if (data) data.removeEventListener('characteristicvaluechanged', onData);
-  tareReadings = null;
   device = null;
   data = null;
   control = null;
@@ -390,10 +504,6 @@ connectButton.addEventListener('click', async () => {
       filters: [{ services: [SERVICE] }, { namePrefix: 'Progressor' }, { namePrefix: 'Crimpdeq' }],
       optionalServices: [SERVICE]
     });
-    if (tareDeviceId !== connectingDevice.id) {
-      tareDeviceId = connectingDevice.id;
-      tareOffset = 0;
-    }
     device = connectingDevice;
     handler = () => onDisconnected(connectingDevice, handler, generation);
     disconnectHandler = handler;
@@ -404,6 +514,7 @@ connectButton.addEventListener('click', async () => {
     control = await service.getCharacteristic(CONTROL);
     data.addEventListener('characteristicvaluechanged', onData);
     await data.startNotifications();
+    await delay(COMMAND_DELAY_MS);
     setNotice('');
   } catch (error) {
     if (connectingDevice?.gatt.connected) connectingDevice.gatt.disconnect();
@@ -418,40 +529,56 @@ connectButton.addEventListener('click', async () => {
 
 tareButton.addEventListener('click', async () => {
   const activeControl = control;
-  if (!activeControl || busy || running) return;
+  if (!activeControl || busy) return;
   busy = true;
   updateControls();
-  const readings = [];
-  tareReadings = readings;
-  let startedForTare = false;
+  const wasRunning = running;
+  let stoppedForTare = false;
+  let startAttempted = false;
   try {
     setNotice('');
-    tareButton.classList.add('tare-progress');
-    tareButton.setAttribute('aria-busy', 'true');
-    startedForTare = true;
-    await activeControl.writeValue(new Uint8Array([COMMAND.start]));
-    await delay(500);
-    if (control !== activeControl || !device?.gatt.connected) throw new Error('Device disconnected.');
-    await activeControl.writeValue(new Uint8Array([COMMAND.stop]));
-    startedForTare = false;
-    if (!readings.length) throw new Error('No measurements received during tare.');
-    const average = readings.reduce((sum, weight) => sum + weight, 0) / readings.length;
-    const latest = readings[readings.length - 1];
+    if (wasRunning) {
+      await activeControl.writeValue(new Uint8Array([COMMAND.stop]));
+      running = false;
+      stoppedForTare = true;
+      await delay(COMMAND_DELAY_MS);
+      if (control !== activeControl || !device?.gatt.connected) throw new Error('Device disconnected.');
+    }
     await activeControl.writeValue(new Uint8Array([COMMAND.tare]));
-    // Shift the hardware zero from the final reading to the half-second average.
-    tareOffset = average - latest;
-    tareDeviceId = device.id;
     if (control !== activeControl || !device?.gatt.connected) throw new Error('Device disconnected.');
+    if (wasRunning) {
+      completeSession();
+      session = new Session();
+      sessionActive = true;
+      scheduleDisplay();
+      await delay(COMMAND_DELAY_MS);
+      if (control !== activeControl || !device?.gatt.connected) throw new Error('Device disconnected.');
+      startAttempted = true;
+      running = true;
+      await activeControl.writeValue(new Uint8Array([COMMAND.start]));
+      stoppedForTare = false;
+    }
     setNotice('');
   } catch (error) {
-    if (startedForTare && control === activeControl) {
-      try { await activeControl.writeValue(new Uint8Array([COMMAND.stop])); } catch {}
+    let message = `Could not tare the sensor: ${error.message}`;
+    if (stoppedForTare && !startAttempted && control === activeControl && device?.gatt.connected) {
+      await delay(COMMAND_DELAY_MS);
+      try {
+        if (control !== activeControl || !device?.gatt.connected) throw new Error('Device disconnected.');
+        startAttempted = true;
+        running = true;
+        await activeControl.writeValue(new Uint8Array([COMMAND.start]));
+      } catch (resumeError) {
+        running = false;
+        completeSession();
+        message += ` Could not resume the session: ${resumeError.message}`;
+      }
+    } else if (startAttempted) {
+      running = false;
+      completeSession();
     }
-    setNotice(`Could not tare the sensor: ${error.message}`, true);
+    setNotice(message, true);
   } finally {
-    tareReadings = null;
-    tareButton.classList.remove('tare-progress');
-    tareButton.removeAttribute('aria-busy');
     busy = false;
     updateControls();
   }
@@ -464,10 +591,15 @@ startButton.addEventListener('click', async () => {
   updateControls();
   let streaming = false;
   try {
-    if (running) await activeControl.writeValue(new Uint8Array([COMMAND.stop]));
-    running = false;
+    if (running) {
+      await activeControl.writeValue(new Uint8Array([COMMAND.stop]));
+      running = false;
+      completeSession();
+      await delay(COMMAND_DELAY_MS);
+    }
     if (control !== activeControl || !device?.gatt.connected) throw new Error('Device disconnected.');
     session = new Session();
+    sessionActive = true;
     scheduleDisplay();
     running = true;
     streaming = true;
@@ -478,6 +610,7 @@ startButton.addEventListener('click', async () => {
     if (streaming && control === activeControl) {
       try { await activeControl.writeValue(new Uint8Array([COMMAND.stop])); } catch {}
     }
+    completeSession();
     setNotice(`Could not start the session: ${error.message}`, true);
   } finally {
     busy = false;
@@ -494,6 +627,7 @@ stopButton.addEventListener('click', async () => {
     await activeControl.writeValue(new Uint8Array([COMMAND.stop]));
     if (control !== activeControl || !device?.gatt.connected) throw new Error('Device disconnected.');
     running = false;
+    completeSession();
     setNotice('');
   } catch (error) {
     setNotice(`Could not stop the session: ${error.message}`, true);
