@@ -96,7 +96,7 @@ body { margin: 0; }
 .gauge-zone-preliminary { fill: #e8f5e9; }
 .gauge-zone-middle { fill: #2da44e; }
 .gauge-scale { fill: #57606a; font-size: 11px; text-anchor: middle; }
-.gauge-needle { stroke: #ff7b72; stroke-width: 4; stroke-linecap: round; transition: transform 120ms ease-out; }
+.gauge-needle { stroke: #000; stroke-width: 4; stroke-linecap: round; transition: transform 120ms ease-out; }
 .gauge-needle[hidden] { display: none; }
 .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
 .metric {

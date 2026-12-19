@@ -36,7 +36,7 @@ let hasBatteryReading = false;
 let session = new Session();
 let sessionActive = false;
 let completedSessions = [];
-let nextSessionNumber = 1;
+let sessionStartedAt = null;
 let frame = null;
 
 function setNotice(message, error = false) {
@@ -231,6 +231,11 @@ function formatTime(seconds) {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
 }
 
+function formatSessionStart(date) {
+  const twoDigits = value => String(value).padStart(2, '0');
+  return `${twoDigits(date.getDate())}.${twoDigits(date.getMonth() + 1)} ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}:${twoDigits(date.getSeconds())}`;
+}
+
 function updateDisplay() {
   const format = value => value === null ? '—' : value.toFixed(2);
   $('current').textContent = format(session.current);
@@ -263,7 +268,7 @@ function renderSessionHistory() {
 
   if (sessionActive) addRow('Current session', session, true);
   for (const completed of completedSessions) {
-    addRow(`Session ${completed.number}`, completed);
+    addRow(formatSessionStart(completed.startedAt), completed);
   }
   if (!sessionActive && completedSessions.length === 0) {
     const row = document.createElement('tr');
@@ -281,11 +286,12 @@ function completeSession() {
   sessionActive = false;
   if (session.maximum !== null || session.maxMean !== null) {
     completedSessions.unshift({
-      number: nextSessionNumber++,
+      startedAt: sessionStartedAt,
       maximum: session.maximum,
       maxMean: session.maxMean
     });
   }
+  sessionStartedAt = null;
   scheduleDisplay();
 }
 
@@ -549,6 +555,7 @@ tareButton.addEventListener('click', async () => {
     if (wasRunning) {
       completeSession();
       session = new Session();
+      sessionStartedAt = new Date();
       sessionActive = true;
       scheduleDisplay();
       await delay(COMMAND_DELAY_MS);
@@ -599,6 +606,7 @@ startButton.addEventListener('click', async () => {
     }
     if (control !== activeControl || !device?.gatt.connected) throw new Error('Device disconnected.');
     session = new Session();
+    sessionStartedAt = new Date();
     sessionActive = true;
     scheduleDisplay();
     running = true;
